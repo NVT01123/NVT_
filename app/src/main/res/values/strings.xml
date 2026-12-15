@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">Screen Relay</string>
+    <string name="capture_channel">Phiên dịch màn hình</string>
+    <string name="capture_notification">Phiên chia sẻ màn hình đang mở</string>
+    <string name="stop_capture">Dừng chia sẻ</string>
+    <style name="TriggerTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowDisablePreview">true</item>
+    </style>
+</resources>
