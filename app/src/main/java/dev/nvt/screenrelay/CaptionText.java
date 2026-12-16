@@ -19,7 +19,7 @@ final class CaptionText {
         RectF unwrappedBounds = drawingBounds(unwrapped);
         float scale = Math.min(1f, Math.min(width / unwrappedBounds.width(), height / unwrappedBounds.height()));
         Fit best = new Fit(unwrapped, unwrappedBounds, scale);
-        if (singleLine || scale == 1f) {
+        if (scale == 1f || (singleLine && (scale >= 0.5f || !content.contains(" ")))) {
             return best;
         }
 
@@ -42,6 +42,10 @@ final class CaptionText {
             if (trial - best.scale() < 0.002f) {
                 break;
             }
+        }
+        // Preserve a single line unless wrapping makes a substantial legibility gain.
+        if (singleLine && (best.layout().getLineCount() > 2 || best.scale() < scale * 1.15f)) {
+            return new Fit(unwrapped, unwrappedBounds, scale);
         }
         return best;
     }

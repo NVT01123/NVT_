@@ -1,18 +1,14 @@
 package dev.nvt.screenrelay;
 
-import android.app.Activity;
 import android.content.Context;
-import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
-import android.os.Bundle;
 import android.util.Base64;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
-import android.view.WindowInsets;
-import android.view.ViewGroup;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -22,18 +18,18 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 import java.io.ByteArrayOutputStream;
 
-public final class LensActivity extends Activity {
+final class LensContent extends FrameLayout {
     private static final int MAX_IMAGE_EDGE = 1000;
     private static final int MAX_JPEG_BYTES = 256 * 1024;
-    private static final String PHOTO = "image";
     private static final String GOOGLE_IMAGES = "https://www.google.com/imghp";
     private static final String LENS_UPLOAD = "https://lens.google.com/v3/upload";
     private WebView results;
-    private TextView status;
+    private final TextView status;
     private boolean submitted;
+    private int resultsRoot = -1;
     private boolean failed;
 
-    static Intent imageSearchIntent(Context context, Bitmap crop) {
+    static byte[] encode(Bitmap crop) {
         float scale = Math.min(1f, MAX_IMAGE_EDGE / (float) Math.max(crop.getWidth(), crop.getHeight()));
         int width = Math.max(1, Math.round(crop.getWidth() * scale));
         int height = Math.max(1, Math.round(crop.getHeight() * scale));
@@ -44,8 +40,7 @@ public final class LensActivity extends Activity {
                 encoded.reset();
                 if (image.compress(Bitmap.CompressFormat.JPEG, quality, encoded)
                         && encoded.size() <= MAX_JPEG_BYTES) {
-                    return new Intent(context, LensActivity.class)
-                            .putExtra(PHOTO, encoded.toByteArray());
+                    return encoded.toByteArray();
                 }
             }
             throw new IllegalArgumentException("The selected image exceeds the upload size");
@@ -56,28 +51,34 @@ public final class LensActivity extends Activity {
         }
     }
 
-    @Override
-    protected void onCreate(Bundle state) {
-        super.onCreate(state);
-        byte[] photo = getIntent().getByteArrayExtra(PHOTO);
-        if (photo == null || photo.length == 0) {
-            finish();
-            return;
-        }
-        results = new WebView(this);
+    LensContent(Context context) {
+        super(context);
+        status = new TextView(context);
+        status.setGravity(Gravity.CENTER);
+        status.setPadding(24, 0, 24, 0);
+        boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        status.setTextColor(dark ? Color.WHITE : 0xff222a3c);
+        status.setBackgroundColor(dark ? 0xff202532 : 0xfff5f7ff);
+        status.setText("Đang tìm hình ảnh bằng Google Lens…");
+        addView(status);
+    }
+
+    void showFailure(String message) {
+        failed = true;
+        status.setText(message);
+        status.setVisibility(View.VISIBLE);
+    }
+
+    void load(byte[] photo) {
+        results = new WebView(getContext());
+        addView(results, 0);
         results.getSettings().setAllowFileAccess(false);
         results.getSettings().setAllowContentAccess(false);
         results.getSettings().setJavaScriptEnabled(true);
         results.getSettings().setDomStorageEnabled(true);
         results.getSettings().setUseWideViewPort(true);
         results.getSettings().setLoadWithOverviewMode(true);
-        status = new TextView(this);
-        status.setGravity(Gravity.CENTER);
-        status.setPadding(24, 24, 24, 24);
-        status.setTextColor(Color.BLACK);
-        status.setBackgroundColor(Color.WHITE);
-        status.setText("Đang tìm hình ảnh bằng Google Lens…");
-        submitted = state != null && state.getBoolean("submitted");
         results.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -85,10 +86,16 @@ public final class LensActivity extends Activity {
             }
 
             @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
+                rememberResultsRoot(view, url);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 if (failed) {
                     return;
                 }
+                rememberResultsRoot(view, url);
                 Uri page = Uri.parse(url);
                 boolean landing = isGoogleImages(page);
                 if (landing && !submitted) {
@@ -116,21 +123,35 @@ public final class LensActivity extends Activity {
                 }
             }
         });
-        FrameLayout container = new FrameLayout(this);
-        container.addView(results, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        container.addView(status, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        container.setOnApplyWindowInsetsListener((view, insets) -> {
-            var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            return insets;
-        });
-        setContentView(container);
-        if (state == null || results.restoreState(state) == null) {
-            submitted = false;
-            results.loadUrl(GOOGLE_IMAGES);
+        results.loadUrl(GOOGLE_IMAGES);
+    }
+
+    private void rememberResultsRoot(WebView view, String url) {
+        if (!submitted || resultsRoot >= 0 || failed || url == null || view != results) {
+            return;
         }
+        // The initial Images page, consent and POST are not user navigation.
+        Uri page = Uri.parse(url);
+        if ("https".equals(page.getScheme()) && !isGoogleImages(page)
+                && !"consent.google.com".equals(page.getHost())
+                && !("lens.google.com".equals(page.getHost()) && "/v3/upload".equals(page.getPath()))) {
+            resultsRoot = view.copyBackForwardList().getCurrentIndex();
+        }
+    }
+
+    boolean canGoBack() {
+        return results != null && resultsRoot >= 0 && results.canGoBack()
+                && results.copyBackForwardList().getCurrentIndex() > resultsRoot;
+    }
+
+    boolean goBack() {
+        if (!canGoBack()) {
+            return false;
+        }
+        failed = false;
+        status.setVisibility(View.GONE);
+        results.goBack();
+        return true;
     }
 
     private static boolean isGoogleImages(Uri page) {
@@ -163,29 +184,20 @@ public final class LensActivity extends Activity {
     }
 
     private void showError(Uri page, String code) {
-        failed = true;
-        Log.w("ScreenRelay", "Google image search " + code + " at " + page.getHost() + page.getPath());
-        status.setText("403".equals(code) ? "Google Lens từ chối yêu cầu tải ảnh (403)."
+        Log.w("ScreenRelay", "Google image search " + code + " at " + page.getHost());
+        showFailure("403".equals(code) ? "Google Lens từ chối yêu cầu tải ảnh (403)."
                 : "Chưa tải được kết quả Google Lens (" + code + ").");
-        status.setVisibility(View.VISIBLE);
     }
 
     @Override
-    protected void onSaveInstanceState(Bundle state) {
-        state.putBoolean("submitted", submitted);
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        failed = true;
         if (results != null) {
-            results.saveState(state);
-        }
-        super.onSaveInstanceState(state);
-    }
-
-    @Override
-    protected void onDestroy() {
-        if (results != null) {
-            ((ViewGroup) results.getParent()).removeView(results);
+            results.stopLoading();
+            removeView(results);
             results.destroy();
             results = null;
         }
-        super.onDestroy();
     }
 }

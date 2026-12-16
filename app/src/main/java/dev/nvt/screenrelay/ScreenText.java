@@ -27,19 +27,23 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.StringJoiner;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 final class ScreenText implements AutoCloseable {
-    record Block(Rect bounds, String text, float lineHeight, int lineCount, String languageHint) {}
-    private record Line(Rect bounds, String text, String languageHint) {}
-    record Caption(Rect bounds, String text, float lineHeight, int lineCount) {}
+    record Block(Rect bounds, String text, float lineHeight, int lineCount, String languageHint, TextStyle style) {
+        Block at(Rect box) {
+            return new Block(box, text, lineHeight, lineCount, languageHint, style);
+        }
 
-    private static final Pattern ADDRESS = Pattern.compile(
-            "(?i)(?<![\\w@])(?:(?:https?|ftp)\\s*:\\s*//[^\\s<>]+"
-            + "|[a-z0-9._%+\\-]+@(?:[a-z0-9-]+\\.)+[a-z]{2,24}"
-            + "|(?:[a-z0-9-]+\\.)+[a-z]{2,24}(?:[/?#][^\\s<>]*)?)(?![\\w@-])");
+        Block styled(TextStyle value) {
+            return new Block(bounds, text, lineHeight, lineCount, languageHint, value);
+        }
+    }
+    private record Line(Rect bounds, String text, String languageHint) {}
+    record Caption(Rect bounds, String text, float lineHeight, int lineCount, TextStyle style) {}
+
+    private static final Pattern ADDRESS = TranslationContext.ADDRESS;
     private static final String VIETNAMESE_MARKERS =
             "ăđơưảạấầẩẫậắằẳẵặẻẽẹếềểễệỉĩịỏọốồổỗộớờởỡợủũụứừửữựỳỷỹỵ";
 
@@ -51,6 +55,8 @@ final class ScreenText implements AutoCloseable {
             new LanguageIdentificationOptions.Builder().setConfidenceThreshold(0.40f).build());
     private final Map<String, Translator> translators = new HashMap<>();
     private final LruCache<String, String> cache = new LruCache<>(300);
+    private final Map<String, Task<String>> pendingTranslations = new HashMap<>();
+    private final Map<String, Task<Void>> downloads = new HashMap<>();
     private boolean closed;
 
     Task<List<Block>> recognize(Bitmap bitmap) {
@@ -88,8 +94,25 @@ final class ScreenText implements AutoCloseable {
 
             blocks.sort(Comparator.comparingInt((Block block) -> block.bounds().top)
                     .thenComparingInt(block -> block.bounds().left));
-            return blocks;
+            return BlockStyle.apply(bitmap, blocks);
         });
+    }
+
+    private static TranslationContext.Topic topicFor(Block current, List<Block> blocks) {
+        if (!TranslationOptions.CONTEXT || current.text().length() > 24) {
+            return TranslationContext.Topic.GENERAL;
+        }
+        StringBuilder nearby = new StringBuilder();
+        Rect a = current.bounds();
+        for (Block other : blocks) {
+            if (current == other) continue;
+            Rect b = other.bounds();
+            int gap = Math.max(b.top - a.bottom, a.top - b.bottom);
+            if (gap <= current.lineHeight() * 3 && Math.min(a.right, b.right) > Math.max(a.left, b.left)) {
+                nearby.append(other.text()).append(' ');
+            }
+        }
+        return TranslationContext.topic(nearby.toString());
     }
 
     Task<List<Caption>> translate(List<Block> blocks, String target) {
@@ -99,7 +122,8 @@ final class ScreenText implements AutoCloseable {
             if (text.codePoints().noneMatch(Character::isLetter)) {
                 continue;
             }
-            pending.add(translateWithoutAddresses(text, target, block.languageHint()).onSuccessTask(result -> Tasks.forResult(
+            TranslationContext.Topic topic = topicFor(block, blocks);
+            pending.add(translateProtected(text, target, block.languageHint(), topic).onSuccessTask(result -> Tasks.forResult(
                     captionFor(block, text, result))));
         }
         return Tasks.whenAllComplete(pending.toArray(new Task<?>[0])).continueWith(ignored -> {
@@ -122,14 +146,30 @@ final class ScreenText implements AutoCloseable {
     private static Optional<Caption> captionFor(Block block, String source, String result) {
         return result == null || result.isBlank() || source.equals(result)
                 ? Optional.empty()
-                : Optional.of(new Caption(block.bounds(), result, block.lineHeight(), block.lineCount()));
+                : Optional.of(new Caption(block.bounds(), result, block.lineHeight(), block.lineCount(), block.style()));
     }
 
-    private Task<String> translateWithoutAddresses(String text, String target, String languageHint) {
-        var addresses = ADDRESS.matcher(text);
+    private Task<String> translateProtected(String text, String target, String languageHint,
+            TranslationContext.Topic topic) {
+        var addresses = (TranslationOptions.CONTEXT ? TranslationContext.PROTECTED : ADDRESS).matcher(text);
         if (!addresses.find()) {
-            return translate(text, target, languageHint);
+            return translate(text, target, languageHint, topic);
         }
+        // Retain sentence context around quantities when ML Kit reproduces them verbatim.
+        // Links and email addresses are always passed through unchanged.
+        if (TranslationOptions.CONTEXT && !ADDRESS.matcher(text).find()) {
+            String words = TranslationContext.PROTECTED.matcher(text).replaceAll(" ");
+            if (words.codePoints().noneMatch(Character::isLetter)) return Tasks.forResult(text);
+            return translate(text, target, languageHint, topic).onSuccessTask(result ->
+                    TranslationContext.preserved(text, result) ? Tasks.forResult(result)
+                            : translateFragments(text, target, languageHint));
+        }
+        return translateFragments(text, target, languageHint);
+    }
+
+    private Task<String> translateFragments(String text, String target, String languageHint) {
+        var addresses = (TranslationOptions.CONTEXT ? TranslationContext.PROTECTED : ADDRESS).matcher(text);
+        if (!addresses.find()) return Tasks.forResult(text);
         List<Task<String>> parts = new ArrayList<>();
         int start = 0;
         do {
@@ -157,21 +197,39 @@ final class ScreenText implements AutoCloseable {
             return Tasks.forResult(part);
         }
         int start = part.indexOf(text);
-        return translate(text, target, languageHint).onSuccessTask(result -> Tasks.forResult(
+        return translate(text, target, languageHint, TranslationContext.Topic.GENERAL).onSuccessTask(result -> Tasks.forResult(
                 part.substring(0, start) + result + part.substring(start + text.length())));
     }
 
-    private Task<String> translate(String text, String target, String languageHint) {
-        String key = target + "\n" + languageHint + "\n" + text;
+    private Task<String> translate(String text, String target, String languageHint, TranslationContext.Topic topic) {
+        String key = "mlkit-v2/" + topic + "/" + target + "\n" + languageHint + "\n" + text;
         String cached = cache.get(key);
         if (cached != null) {
             return Tasks.forResult(cached);
         }
+        Task<String> pending = pendingTranslations.get(key);
+        if (pending != null) {
+            return pending;
+        }
+        String contextual = TranslationContext.label(text, target, topic);
+        Task<String> task = contextual == null ? translateUncached(text, target, languageHint)
+                : Tasks.forResult(contextual);
+        pendingTranslations.put(key, task);
+        task.addOnCompleteListener(done -> {
+            pendingTranslations.remove(key);
+            if (!closed && done.isSuccessful() && done.getResult() != null) {
+                cache.put(key, done.getResult());
+            }
+        });
+        return task;
+    }
+
+    private Task<String> translateUncached(String text, String target, String languageHint) {
         if (hasChineseScript(text)) {
-            return translateFrom(text, TranslateLanguage.CHINESE, target, key);
+            return translateFrom(text, TranslateLanguage.CHINESE, target);
         }
         if (hasVietnameseMarkers(text)) {
-            return translateFrom(text, TranslateLanguage.VIETNAMESE, target, key);
+            return translateFrom(text, TranslateLanguage.VIETNAMESE, target);
         }
         return languageId.identifyLanguage(text).continueWithTask(result -> {
             if (closed) {
@@ -190,7 +248,7 @@ final class ScreenText implements AutoCloseable {
                 // Short English controls can be classified as Vietnamese in isolation.
                 source = hint;
             }
-            return translateFrom(text, source, target, key);
+            return translateFrom(text, source, target);
         });
     }
 
@@ -208,17 +266,27 @@ final class ScreenText implements AutoCloseable {
         return ADDRESS.matcher(text.strip()).matches();
     }
 
-    private Task<String> translateFrom(String text, String source, String target, String cacheKey) {
+    private Task<String> translateFrom(String text, String source, String target) {
         if (source == null || source.equals(target)) {
             return Tasks.forResult(text);
         }
-        Translator translator = translators.computeIfAbsent(source + "-" + target, ignored ->
+        String pair = source + "-" + target;
+        Translator translator = translators.computeIfAbsent(pair, ignored ->
                 Translation.getClient(new TranslatorOptions.Builder()
                         .setSourceLanguage(source).setTargetLanguage(target).build()));
-        return translator.downloadModelIfNeeded().onSuccessTask(ignored -> closed
+        Task<Void> ready = downloads.get(pair);
+        if (ready == null) {
+            ready = translator.downloadModelIfNeeded();
+            downloads.put(pair, ready);
+            ready.addOnCompleteListener(done -> {
+                if (!done.isSuccessful()) {
+                    downloads.remove(pair);
+                }
+            });
+        }
+        return ready.onSuccessTask(ignored -> closed
                 ? Tasks.forException(new IllegalStateException("ScreenText closed"))
-                : translator.translate(text))
-                .addOnSuccessListener(result -> cache.put(cacheKey, result));
+                : translator.translate(text));
     }
 
     private static boolean hasChineseScript(String text) {
@@ -257,11 +325,19 @@ final class ScreenText implements AutoCloseable {
         return hint == null ? "" : hint;
     }
 
+    private static boolean continues(Line previous, Line next) {
+        Rect a = previous.bounds();
+        Rect b = next.bounds();
+        return previous.languageHint().equals(next.languageHint())
+                && TextGeometry.continues(a.left, a.right, a.bottom, a.height(),
+                        b.left, b.right, b.top, b.height());
+    }
+
     private static void appendRuns(List<Block> blocks, List<Line> lines, Predicate<Line> include) {
         List<Line> run = new ArrayList<>();
         for (Line line : lines) {
             boolean accepted = !isAddress(line.text()) && include.test(line);
-            if (!accepted || (!run.isEmpty() && !run.get(0).languageHint().equals(line.languageHint()))) {
+            if (!accepted || (!run.isEmpty() && !continues(run.get(run.size() - 1), line))) {
                 appendRun(blocks, run);
                 run.clear();
             }
@@ -277,16 +353,20 @@ final class ScreenText implements AutoCloseable {
             return;
         }
         Rect bounds = new Rect(lines.get(0).bounds());
-        StringJoiner text = new StringJoiner(" ");
+        StringBuilder text = new StringBuilder();
         int[] heights = new int[lines.size()];
         for (int i = 0; i < lines.size(); i++) {
             Line line = lines.get(i);
             bounds.union(line.bounds());
-            text.add(line.text());
+            String part = line.text().strip();
+            if (!text.isEmpty() && !(isHan(text.codePointBefore(text.length())) && isHan(part.codePointAt(0)))) {
+                text.append(' ');
+            }
+            text.append(part);
             heights[i] = line.bounds().height();
         }
         blocks.add(new Block(bounds, text.toString(), lineHeight(heights, lines.size(), bounds.height()),
-                lines.size(), lines.get(0).languageHint()));
+                lines.size(), lines.get(0).languageHint(), TextStyle.NORMAL));
     }
 
     private static float lineHeight(int[] heights, int count, int blockHeight) {
@@ -315,6 +395,8 @@ final class ScreenText implements AutoCloseable {
         languageId.close();
         translators.values().forEach(Translator::close);
         translators.clear();
+        pendingTranslations.clear();
+        downloads.clear();
     }
 
 }

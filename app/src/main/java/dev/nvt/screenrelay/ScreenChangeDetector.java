@@ -1,7 +1,8 @@
 package dev.nvt.screenrelay;
 
 final class ScreenChangeDetector {
-    private static final long SETTLE_MS = 140;
+    private static final long LOCAL_SETTLE_MS = 140;
+    private static final long SCROLL_SETTLE_MS = 90;
     static final int WIDTH = 64;
     static final int HEIGHT = 96;
 
@@ -13,7 +14,7 @@ final class ScreenChangeDetector {
 
     private int[] reference;
     private int[] candidate;
-    private long candidateSince;
+    private long confirmationAt;
 
     void reset() {
         reference = null;
@@ -21,7 +22,7 @@ final class ScreenChangeDetector {
     }
 
     long nextConfirmationAt() {
-        return candidate == null ? Long.MAX_VALUE : candidateSince + SETTLE_MS;
+        return candidate == null ? Long.MAX_VALUE : confirmationAt;
     }
 
     Region settledChange(int[] pixels, long now) {
@@ -44,7 +45,8 @@ final class ScreenChangeDetector {
             return null;
         }
         candidate = pixels;
-        candidateSince = now;
+        Region region = changedRegion(reference, pixels);
+        confirmationAt = now + (region != null && !region.local() ? SCROLL_SETTLE_MS : LOCAL_SETTLE_MS);
         return null;
     }
 
@@ -54,6 +56,32 @@ final class ScreenChangeDetector {
             System.arraycopy(pixels, offset, reference, offset, region.right() - region.left());
         }
         candidate = null;
+    }
+
+    // A small animation during OCR must not invalidate unrelated translations.
+    // Keep the stricter clean-frame threshold here, before overlay attenuation.
+    static Region cleanChange(int[] first, int[] second) {
+        int left = WIDTH, top = HEIGHT, right = 0, bottom = 0, count = 0;
+        for (int i = 0; i < first.length; i++) {
+            if (difference(first[i], second[i]) <= 20) {
+                continue;
+            }
+            count++;
+            int x = i % WIDTH;
+            int y = i / WIDTH;
+            left = Math.min(left, x);
+            top = Math.min(top, y);
+            right = Math.max(right, x + 1);
+            bottom = Math.max(bottom, y + 1);
+        }
+        if (count <= 20) {
+            // Keep compact text edits even when the total changed area is tiny.
+            Region compact = count >= 6 ? new Region(left, top, right, bottom) : null;
+            if (compact == null || !compact.local()) {
+                return null;
+            }
+        }
+        return new Region(left, top, right, bottom);
     }
 
     static Region changedRegion(int[] first, int[] second) {
@@ -124,7 +152,7 @@ final class ScreenChangeDetector {
         return true;
     }
 
-    private static int difference(int a, int b) {
+    static int difference(int a, int b) {
         int red = Math.abs((a >> 16 & 255) - (b >> 16 & 255));
         int green = Math.abs((a >> 8 & 255) - (b >> 8 & 255));
         int blue = Math.abs((a & 255) - (b & 255));
