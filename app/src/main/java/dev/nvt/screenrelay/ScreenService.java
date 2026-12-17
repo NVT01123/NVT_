@@ -37,7 +37,10 @@ import android.widget.Toast;
 import com.google.android.gms.tasks.Task;
 import com.google.android.gms.tasks.Tasks;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.Set;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -86,6 +89,7 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
     private long session;
     private long retryTranslationAt;
     private Scan lastScan;
+    private final PageHistory<ScreenText.Block> history = new PageHistory<>();
     private Rect previewBounds;
     private long firstPreviewFrame;
     private long previewAllowedAt;
@@ -93,9 +97,8 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
 
     private record Sample(ScreenCanvas.Frame frame, int[] pixels) {}
     private record Scan(Sample sample, List<ScreenText.Caption> captions, List<ScreenText.Block> blocks) {}
-    private record LocalUpdate(Rect area, ScreenChangeDetector.Region grid, int[] before) {}
+    private record LocalUpdate(Rect area, ScreenChangeDetector.Region grid, int[] before, boolean restore) {}
     private LocalUpdate localUpdate;
-    private ScreenChangeDetector.Region previewRebase;
     private ScreenChangeDetector.Region quietRegion;
     private long quietUntil;
 
@@ -522,8 +525,8 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
     }
 
     private void schedulePreview(long when) {
-        if (localUpdate != null || previewBounds == null || toolbarInteracting()
-                || canvas.getVisibility() != View.VISIBLE) {
+        if (firstPreviewFrame == Long.MAX_VALUE || localUpdate != null || previewBounds == null
+                || toolbarInteracting() || canvas.getVisibility() != View.VISIBLE) {
             return;
         }
         long at = Math.max(when, previewAllowedAt);
@@ -539,7 +542,7 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
         main.removeCallbacks(previewTick);
         previewScheduledAt = Long.MAX_VALUE;
         previewBounds = null;
-        previewRebase = null;
+        if (canvas != null) canvas.afterNextDraw(null);
         pendingRegion = null;
         localUpdate = null;
         quietRegion = null;
@@ -560,15 +563,11 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
         previewAllowedAt = now + MIN_PREVIEW_INTERVAL_MS;
         int[] preview = capture.samplePreview(previewBounds, toolbarMask(), firstPreviewFrame);
         if (preview != null) {
-            if (previewRebase != null) {
-                screenChanges.updateRegion(preview, previewRebase);
-                previewRebase = null;
-            }
             ScreenChangeDetector.Region change = screenChanges.settledChange(preview, now);
             if (pendingRegion != null) {
                 Rect region = pendingRegion;
                 pendingRegion = null;
-                refreshPatch(region, preview);
+                refreshPatch(region, preview, true);
                 return;
             }
             if (exposedToolbar != null) {
@@ -604,15 +603,15 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
 
     private void refreshLocalRegion(ScreenChangeDetector.Region change, int[] preview) {
         ScreenCanvas.Frame reference = lastScan.sample().frame();
-        refreshPatch(patchBounds(change, reference.bitmap().getWidth(), reference.bitmap().getHeight()), preview);
+        refreshPatch(patchBounds(change, reference.bitmap().getWidth(), reference.bitmap().getHeight()), preview, false);
     }
 
-    private void refreshPatch(Rect area, int[] preview) {
+    private void refreshPatch(Rect area, int[] preview, boolean restore) {
         ScreenCanvas.Frame reference = lastScan.sample().frame();
         int width = reference.bitmap().getWidth();
         int height = reference.bitmap().getHeight();
         ScreenChangeDetector.Region grid = patchGrid(area, width, height);
-        LocalUpdate update = new LocalUpdate(area, grid, preview);
+        LocalUpdate update = new LocalUpdate(area, grid, preview, restore);
         localUpdate = update;
         boolean hidesCaptions = lastScan.captions().stream()
                 .anyMatch(caption -> Rect.intersects(area, caption.bounds()));
@@ -647,19 +646,23 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
                 (int) Math.ceil(change.bottom() * (double) height / ScreenChangeDetector.HEIGHT));
         int padding = Math.max(2, width / 180);
         area.inset(-padding, -padding);
-        // Include complete OCR blocks intersected by the patch so replacing it cannot cut a caption in two.
+        expandToBlocks(area, lastScan.blocks());
+        area.intersect(0, 0, width, height);
+        return area;
+    }
+
+    // Include complete OCR blocks so replacing a patch never cuts a caption in two.
+    private static void expandToBlocks(Rect area, List<ScreenText.Block> blocks) {
         boolean expanded;
         do {
             expanded = false;
-            for (ScreenText.Block block : lastScan.blocks()) {
+            for (ScreenText.Block block : blocks) {
                 if (Rect.intersects(area, block.bounds()) && !area.contains(block.bounds())) {
                     area.union(block.bounds());
                     expanded = true;
                 }
             }
         } while (expanded);
-        area.intersect(0, 0, width, height);
-        return area;
     }
 
     private static ScreenChangeDetector.Region patchGrid(Rect area, int width, int height) {
@@ -689,14 +692,35 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
             }
             List<ScreenText.Block> previous = lastScan.blocks().stream()
                     .filter(block -> Rect.intersects(area, block.bounds())).toList();
-            if (sameTextAndPosition(previous, blocks)
+            Bitmap before = lastScan.sample().frame().bitmap();
+            int[] oldPixels = new int[area.width() * 8];
+            int[] newPixels = new int[oldPixels.length];
+            blocks = ScreenText.restoreUnchanged(blocks, previous, box -> {
+                if (!area.contains(box)) return false;
+                for (int y = box.top; y < box.bottom; y += 8) {
+                    int rows = Math.min(8, box.bottom - y);
+                    int width = box.width();
+                    before.getPixels(oldPixels, 0, width, box.left, y, width, rows);
+                    patch.getPixels(newPixels, 0, width, box.left - area.left, y - area.top, width, rows);
+                    if (!java.util.Arrays.equals(oldPixels, 0, width * rows, newPixels, 0, width * rows)) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+            if (!update.restore() && sameTextAndPosition(previous, blocks)
                     && lastScan.captions().stream().noneMatch(caption -> Rect.intersects(area, caption.bounds())
                             && backgroundChanged(caption.bounds(), area, patch))) {
                 finishLocalRegion(update, false, true);
                 return;
             }
 
-            text().translate(ocr.getResult(), target).addOnCompleteListener(translated -> {
+            // Compare neighbours in full-screen coordinates, including headings outside the crop.
+            lastScan.blocks().stream().filter(block -> !Rect.intersects(area, block.bounds()))
+                    .forEach(blocks::add);
+            blocks.sort(Comparator.comparingInt((ScreenText.Block block) -> block.bounds().top)
+                    .thenComparingInt(block -> block.bounds().left));
+            text().translatePage(blocks, target, previous, true).addOnCompleteListener(translated -> {
                 if (localUpdate != update) {
                     return;
                 }
@@ -711,12 +735,7 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
                     finishLocalRegion(update, false, false);
                     return;
                 }
-                List<ScreenText.Caption> captions = new ArrayList<>();
-                for (ScreenText.Caption caption : translated.getResult()) {
-                    captions.add(new ScreenText.Caption(offset(caption.bounds(), area), caption.text(),
-                            caption.lineHeight(), caption.lineCount(), caption.style()));
-                }
-                replaceRegion(update, patch, captions, blocks);
+                replaceRegion(update, patch, translated.getResult());
             });
         });
     }
@@ -739,8 +758,7 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
         return false;
     }
 
-    private void replaceRegion(LocalUpdate update, Bitmap patch, List<ScreenText.Caption> captions,
-            List<ScreenText.Block> blocks) {
+    private void replaceRegion(LocalUpdate update, Bitmap patch, List<ScreenText.Block> blocks) {
         Rect area = update.area();
         ScreenCanvas.Frame previous = lastScan.sample().frame();
         Bitmap merged = previous.bitmap().copy(Bitmap.Config.ARGB_8888, true);
@@ -749,35 +767,37 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
             return;
         }
         new Canvas(merged).drawBitmap(patch, area.left, area.top, null);
-        lastScan.captions().stream().filter(caption -> !Rect.intersects(area, caption.bounds()))
-                .forEach(captions::add);
-        lastScan.blocks().stream().filter(block -> !Rect.intersects(area, block.bounds()))
-                .forEach(blocks::add);
-        blocks.sort(Comparator.comparingInt((ScreenText.Block block) -> block.bounds().top)
-                .thenComparingInt(block -> block.bounds().left));
+        List<ScreenText.Caption> captions = ScreenText.captions(blocks);
         ScreenCanvas.Frame frame = new ScreenCanvas.Frame(merged, previous.bounds());
+        screenChanges.expectOverlay(update.before(), update.grid());
+        // A changed heading can also change a nearby label outside this patch.
+        // Only mark captions added, removed or replaced by this update.
+        includeCaptionAreas(frame, lastScan.captions(), captions);
+        includeCaptionAreas(frame, captions, lastScan.captions());
         lastScan = new Scan(new Sample(frame, fingerprint(merged)), captions, blocks);
-        firstPreviewFrame = capture.nextFrameNumber();
+        if (!blocks.isEmpty()) {
+            String language = target;
+            ProjectionCapture owner = capture;
+            worker.execute(() -> {
+                PageHistory.Key key = pageKey(language, merged);
+                main.post(() -> {
+                    if (owner == capture) history.remember(key, blocks);
+                });
+            });
+        }
+        waitForCaptionDraw();
         canvas.updateCaptions(frame, captions);
         finishLocalRegion(update, true, true);
     }
 
     private void finishLocalRegion(LocalUpdate update, boolean redrawn, boolean inspected) {
         localUpdate = null;
+        if (redrawn) return; // The draw callback resumes preview sampling.
         if (inspected) {
-            // Keep the old reference outside this patch. Otherwise a concurrent scroll could be lost.
-            if (redrawn) {
-                previewRebase = update.grid();
-            } else {
-                screenChanges.updateRegion(update.before(), update.grid());
-            }
+            screenChanges.updateRegion(update.before(), update.grid());
         }
-        if (!redrawn) {
-            quietRegion = update.grid();
-            quietUntil = SystemClock.uptimeMillis() + UNCHANGED_REGION_RETRY_MS;
-        }
-        previewAllowedAt = Math.max(previewAllowedAt,
-                SystemClock.uptimeMillis() + (redrawn ? CAPTION_COMPOSITION_MS : 0));
+        quietRegion = update.grid();
+        quietUntil = SystemClock.uptimeMillis() + UNCHANGED_REGION_RETRY_MS;
         onProjectedFrame();
     }
 
@@ -801,7 +821,7 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
             ScreenText.Block changed = newBlocks.get(i);
             Rect a = old.bounds();
             Rect b = changed.bounds();
-            if (!old.text().equals(changed.text()) || !old.languageHint().equals(changed.languageHint())
+            if (!old.text().equals(changed.text())
                     || !old.style().equals(changed.style()) || old.lineCount() != changed.lineCount() || Math.abs(a.left - b.left) > 3
                     || Math.abs(a.top - b.top) > 3 || Math.abs(a.right - b.right) > 3
                     || Math.abs(a.bottom - b.bottom) > 3) {
@@ -854,9 +874,9 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
                 Rect area = patchBounds(change, content.bitmap().getWidth(), content.bitmap().getHeight());
                 List<ScreenText.Caption> stable = lastScan.captions().stream()
                         .filter(caption -> !Rect.intersects(area, caption.bounds())).toList();
-                // Drop stale blocks too, so an identical OCR result can restore hidden captions.
-                lastScan = new Scan(latestSample, stable, lastScan.blocks().stream()
-                        .filter(block -> !Rect.intersects(area, block.bounds())).toList());
+                // Keep decisions for matching, but do not draw them until the patch is verified.
+                // Keep the original pixels paired with their OCR until the patch is committed.
+                lastScan = new Scan(lastScan.sample(), stable, lastScan.blocks());
                 drawTranslation(content, stable);
                 pendingRegion = area;
                 return;
@@ -877,7 +897,13 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
         if (cropped == null) {
             return null;
         }
-        Rect excluded = toolbarMask();
+        // Preview needs a shadow margin. For OCR, mask just the visible controls
+        // so the padding cannot cut through a row of labels below the toolbar.
+        Rect excluded = new Rect(toolbarBounds);
+        excluded.left += toolbar.getPaddingLeft();
+        excluded.right -= toolbar.getPaddingRight();
+        excluded.top += toolbar.getPaddingTop();
+        excluded.bottom -= toolbar.getPaddingBottom();
         if (!excluded.intersect(cropped.bounds())) {
             return cropped;
         }
@@ -922,6 +948,12 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
                 (int) Math.ceil((area.bottom - bounds.top) * (double) ScreenChangeDetector.HEIGHT / bounds.height()));
     }
 
+    private static PageHistory.Key pageKey(String target, Bitmap image) {
+        int width = image.getWidth();
+        return PageHistory.Key.read(target, width, image.getHeight(),
+                (y, rows, buffer) -> image.getPixels(buffer, 0, width, 0, y, width, rows));
+    }
+
     private void translate(Sample sample) {
         main.removeCallbacks(sampleNext);
         translationInFlight = true;
@@ -929,19 +961,22 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
         String language = target;
         Bitmap image = sample.frame().bitmap();
         Scan previous = lastScan;
-        if (TranslationOptions.SCROLL && previous != null
-                && previous.sample().frame().bounds().equals(sample.frame().bounds())) {
-            worker.execute(() -> {
-                ScrollReuse match = ScrollReuse.compare(previous.sample().frame().bitmap(), image, previous.blocks());
-                main.post(() -> {
-                    if (toolbar != null && currentSession == session) {
-                        recognizeFrame(sample, currentSession, language, match);
-                    }
-                });
+        worker.execute(() -> {
+            PageHistory.Key key = pageKey(language, image);
+            ScrollReuse match = TranslationOptions.SCROLL && previous != null
+                    && previous.sample().frame().bounds().equals(sample.frame().bounds())
+                    ? ScrollReuse.compare(previous.sample().frame().bitmap(), image, previous.blocks()) : null;
+            main.post(() -> {
+                if (toolbar == null || currentSession != session) return;
+                PageHistory.Page<ScreenText.Block> saved = history.closest(key);
+                if (saved != null && key.identical(saved.key()) && ScreenText.complete(saved.blocks())) {
+                    reusedBlocks = saved.blocks().size();
+                    finishTranslation(sample, currentSession, key, saved.blocks());
+                } else {
+                    recognizeFrame(sample, currentSession, key, match, saved);
+                }
             });
-        } else {
-            recognizeFrame(sample, currentSession, language, null);
-        }
+        });
     }
 
     private Task<List<ScreenText.Block>> recognizeStrips(Bitmap image, ScrollReuse match) {
@@ -974,26 +1009,77 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
         });
     }
 
-    private void recognizeFrame(Sample sample, long currentSession, String language, ScrollReuse match) {
+    private Task<List<ScreenText.Block>> recognizeAfterToggle(Bitmap image, PageHistory.Key key,
+            PageHistory.Page<ScreenText.Block> saved) {
+        PageHistory.Band band = key.changedBand(saved.key());
+        if (band == null) {
+            fullPasses++;
+            return text().recognize(image);
+        }
+        Rect area = new Rect(0, band.top(), image.getWidth(), band.bottom());
+        expandToBlocks(area, saved.blocks());
+        if (area.top < 0 || area.bottom > image.getHeight() || area.height() * 2 > image.getHeight()) {
+            fullPasses++;
+            return text().recognize(image);
+        }
+        Bitmap patch = Bitmap.createBitmap(image, 0, area.top, image.getWidth(), area.height());
+        List<ScreenText.Block> blocks = new ArrayList<>();
+        for (ScreenText.Block old : saved.blocks()) {
+            if (!Rect.intersects(area, old.bounds())) blocks.add(old);
+        }
+        reusedBlocks = blocks.size();
+        long currentSession = session;
+        return text().recognize(patch).continueWithTask(changed -> {
+            if (!changed.isSuccessful()) {
+                if (session != currentSession || toolbar == null) return changed;
+                fullPasses++;
+                reusedBlocks = 0;
+                return text().recognize(image);
+            }
+            for (ScreenText.Block block : changed.getResult()) {
+                blocks.add(block.at(offset(block.bounds(), area)));
+            }
+            return Tasks.forResult(blocks);
+        });
+    }
+
+    private void recognizeFrame(Sample sample, long currentSession, PageHistory.Key key, ScrollReuse match,
+            PageHistory.Page<ScreenText.Block> saved) {
+        String language = key.target();
         Bitmap image = sample.frame().bitmap();
-        if (match == null) fullPasses++;
         reusedBlocks = match == null ? 0 : match.retained().size();
-        Task<List<ScreenText.Block>> recognition = match == null
-                ? text().recognize(image) : recognizeStrips(image, match);
+        Task<List<ScreenText.Block>> recognition;
+        if (match != null) {
+            recognition = recognizeStrips(image, match);
+        } else if (lastScan == null && saved != null) {
+            recognition = recognizeAfterToggle(image, key, saved);
+        } else {
+            fullPasses++;
+            recognition = text().recognize(image);
+        }
         recognition.addOnCompleteListener(ocr -> {
             if (toolbar == null || session != currentSession) {
                 return;
             }
             if (!ocr.isSuccessful()) {
                 if (match != null) {
-                    recognizeFrame(sample, currentSession, language, null);
+                    recognizeFrame(sample, currentSession, key, null, saved);
                     return;
                 }
                 Log.w("ScreenRelay", "OCR could not read the selected display", ocr.getException());
                 translationFailed("Chưa nhận dạng được chữ trên màn hình.");
                 return;
             }
-            text().translate(ocr.getResult(), language).addOnCompleteListener(result -> {
+            List<ScreenText.Block> previous = lastScan != null
+                    && lastScan.sample().frame().bounds().equals(sample.frame().bounds())
+                    ? lastScan.blocks() : List.of();
+            List<ScreenText.Block> blocks = ocr.getResult();
+            if (saved != null) {
+                blocks = ScreenText.restoreUnchanged(blocks, saved.blocks(), box ->
+                        (match == null || box.bottom <= match.top() || box.top >= match.bottom())
+                                && key.unchanged(saved.key(), box.left, box.top, box.right, box.bottom));
+            }
+            text().translatePage(blocks, language, previous, false).addOnCompleteListener(result -> {
                 if (toolbar == null || session != currentSession) {
                     return;
                 }
@@ -1002,21 +1088,22 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
                     translationFailed("Chưa tải được mô hình dịch " + ("vi".equals(language) ? "tiếng Việt" : "tiếng Anh") + ".");
                     return;
                 }
-                translationInFlight = false;
-                Log.d("ScreenRelay", "Dịch " + language + ": OCR=" + ocr.getResult().size()
-                        + ", bản dịch=" + result.getResult().size());
-                lastScan = new Scan(sample, result.getResult(), ocr.getResult());
-                // OCR may finish after the user has scrolled again. Validate against the newest clean frame.
-                capture.requestFrame(false, newest -> {
-                    if (toolbar == null || session != currentSession) {
-                        return;
-                    }
-                    scheduleSample(SAMPLE_INTERVAL_MS);
-                    if (newest != null) {
-                        acceptTranslationFrame(newest);
-                    }
-                });
+                finishTranslation(sample, currentSession, key, result.getResult());
             });
+        });
+    }
+
+    private void finishTranslation(Sample sample, long currentSession, PageHistory.Key key,
+            List<ScreenText.Block> blocks) {
+        translationInFlight = false;
+        List<ScreenText.Caption> captions = ScreenText.captions(blocks);
+        history.remember(key, blocks);
+        lastScan = new Scan(sample, captions, blocks);
+        // Validate even a cache hit against the latest frame in case the user scrolled.
+        capture.requestFrame(false, newest -> {
+            if (toolbar == null || session != currentSession) return;
+            scheduleSample(SAMPLE_INTERVAL_MS);
+            if (newest != null) acceptTranslationFrame(newest);
         });
     }
 
@@ -1027,13 +1114,45 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
     }
 
+    private void includeCaptionAreas(ScreenCanvas.Frame frame, List<ScreenText.Caption> captions,
+            List<ScreenText.Caption> other) {
+        int width = frame.bitmap().getWidth();
+        int height = frame.bitmap().getHeight();
+        Rect bounds = new Rect(0, 0, width, height);
+        Set<ScreenText.Caption> retained = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (other != null) retained.addAll(other);
+        for (ScreenText.Caption caption : captions) {
+            if (retained.contains(caption)) continue;
+            Rect box = new Rect(caption.bounds());
+            // Allow a pixel of rounding between the cropped bitmap and projection.
+            box.inset(-1, -1);
+            if (box.intersect(bounds)) {
+                screenChanges.includeOverlay(toPreviewRegion(box, bounds));
+            }
+        }
+    }
+
+    private void waitForCaptionDraw() {
+        firstPreviewFrame = Long.MAX_VALUE;
+        canvas.afterNextDraw(() -> {
+            firstPreviewFrame = capture.nextFrameNumber();
+            previewAllowedAt = SystemClock.uptimeMillis();
+            screenChanges.overlayDrawn(previewAllowedAt);
+        });
+    }
+
     private void drawTranslation(ScreenCanvas.Frame frame, List<ScreenText.Caption> captions) {
         resetPreview();
         main.removeCallbacks(sampleNext);
-        boolean hasCaptions = !captions.isEmpty();
-        firstPreviewFrame = capture.nextFrameNumber() - (hasCaptions ? 0 : 1);
         previewBounds = frame.bounds();
-        previewAllowedAt = SystemClock.uptimeMillis() + (hasCaptions ? CAPTION_COMPOSITION_MS : 0);
+        previewAllowedAt = SystemClock.uptimeMillis();
+        firstPreviewFrame = capture.nextFrameNumber() - 1;
+        if (!captions.isEmpty()) {
+            int[] before = capture.samplePreview(previewBounds, toolbarMask(), firstPreviewFrame);
+            screenChanges.expectOverlay(before, null);
+            includeCaptionAreas(frame, captions, null);
+            waitForCaptionDraw();
+        }
         canvas.showCaptions(frame, captions);
         canvas.setVisibility(View.VISIBLE);
         if (refreshStart != 0 && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
@@ -1208,6 +1327,7 @@ public final class ScreenService extends Service implements ScreenToolbar.Action
     }
 
     private void releaseSession() {
+        history.clear();
         if (active == this) {
             active = null;
         }

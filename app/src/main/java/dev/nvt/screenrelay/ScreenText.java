@@ -26,21 +26,46 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
+import java.util.concurrent.ForkJoinPool;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 final class ScreenText implements AutoCloseable {
-    record Block(Rect bounds, String text, float lineHeight, int lineCount, String languageHint, TextStyle style) {
+    // Decisions live only as long as their screen blocks. A null caption means the
+    // translation succeeded but the original text should remain visible.
+    private record Decision(String target, TranslationContext.Topic topic, Caption caption) {}
+
+    record Block(Rect bounds, String text, float lineHeight, int lineCount, String languageHint,
+            TextStyle style, Decision decision) {
+        Block(Rect bounds, String text, float lineHeight, int lineCount, String languageHint, TextStyle style) {
+            this(bounds, TranslationContinuity.normalize(text), lineHeight, lineCount, languageHint, style, null);
+        }
+
         Block at(Rect box) {
-            return new Block(box, text, lineHeight, lineCount, languageHint, style);
+            Block moved = new Block(box, text, lineHeight, lineCount, languageHint, style, null);
+            return moved.reuse(this);
         }
 
         Block styled(TextStyle value) {
-            return new Block(bounds, text, lineHeight, lineCount, languageHint, value);
+            return new Block(bounds, text, lineHeight, lineCount, languageHint, value, null);
+        }
+
+        Block reuse(Block previous) {
+            if (previous.decision == null || previous == this) return this;
+            Caption old = previous.decision.caption();
+            return resolved(previous.decision.target(), previous.decision.topic(), previous.languageHint,
+                    old == null ? text : old.text());
+        }
+
+        Block resolved(String target, TranslationContext.Topic topic, String hint, String result) {
+            if (result == null || result.isBlank()) {
+                return new Block(bounds, text, lineHeight, lineCount, hint, style, null);
+            }
+            Caption caption = text.equals(result) ? null : new Caption(bounds, result, lineHeight, lineCount, style);
+            return new Block(bounds, text, lineHeight, lineCount, hint, style, new Decision(target, topic, caption));
         }
     }
-    private record Line(Rect bounds, String text, String languageHint) {}
+    private record Line(Rect bounds, String text, String languageHint, boolean separate) {}
     record Caption(Rect bounds, String text, float lineHeight, int lineCount, TextStyle style) {}
 
     private static final Pattern ADDRESS = TranslationContext.ADDRESS;
@@ -60,24 +85,38 @@ final class ScreenText implements AutoCloseable {
     private boolean closed;
 
     Task<List<Block>> recognize(Bitmap bitmap) {
-        InputImage input = InputImage.fromBitmap(bitmap, 0);
+        return Tasks.forResult(bitmap).continueWith(ForkJoinPool.commonPool(), task -> {
+            int width = bitmap.getWidth(), height = bitmap.getHeight();
+            int[] pixels = new int[width * height];
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
+            return BadgeInk.flatten(pixels, width, height)
+                    ? Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888) : bitmap;
+        }).onSuccessTask(prepared -> {
+            if (closed) return Tasks.forException(new IllegalStateException("Recognizer closed"));
+            return recognizePrepared(bitmap, prepared);
+        });
+    }
+
+    private Task<List<Block>> recognizePrepared(Bitmap bitmap, Bitmap prepared) {
+        InputImage input = InputImage.fromBitmap(prepared, 0);
         Task<Text> latin = latinRecognizer.process(input);
         Task<Text> chinese = chineseRecognizer.process(input);
-        return Tasks.whenAllComplete(latin, chinese).continueWith(ignored -> {
+        return Tasks.whenAllComplete(latin, chinese).continueWith(ForkJoinPool.commonPool(), ignored -> {
             if (!latin.isSuccessful() && !chinese.isSuccessful()) {
                 throw new IllegalStateException("OCR failed", latin.getException());
             }
 
             List<Block> blocks = new ArrayList<>();
+            RowLayout layout = new RowLayout(prepared);
             List<Rect> chineseLineBounds = new ArrayList<>();
             List<List<Line>> latinLines = latin.isSuccessful()
-                    ? latin.getResult().getTextBlocks().stream().map(ScreenText::readLines).toList()
+                    ? latin.getResult().getTextBlocks().stream().map(block -> readLines(block, layout)).toList()
                     : List.of();
             List<Rect> addressBounds = latinLines.stream().flatMap(List::stream)
                     .filter(line -> isAddress(line.text())).map(Line::bounds).toList();
             if (chinese.isSuccessful()) {
                 for (Text.TextBlock block : chinese.getResult().getTextBlocks()) {
-                    appendRuns(blocks, readLines(block), line -> {
+                    appendRuns(blocks, readLines(block, layout), line -> {
                         if (latin.isSuccessful() && (line.text().codePoints().noneMatch(ScreenText::isHan)
                                 || addressBounds.stream().anyMatch(bounds -> overlaps(line.bounds(), bounds)))) {
                             return false;
@@ -115,38 +154,130 @@ final class ScreenText implements AutoCloseable {
         return TranslationContext.topic(nearby.toString());
     }
 
-    Task<List<Caption>> translate(List<Block> blocks, String target) {
-        List<Task<Optional<Caption>>> pending = new ArrayList<>();
+    static List<Caption> captions(List<Block> blocks) {
+        List<Caption> result = new ArrayList<>();
         for (Block block : blocks) {
-            String text = block.text().replaceAll("\\s+", " ").trim();
-            if (text.codePoints().noneMatch(Character::isLetter)) {
+            if (block.decision != null && block.decision.caption() != null) {
+                result.add(block.decision.caption());
+            }
+        }
+        return result;
+    }
+
+    Task<List<Caption>> translate(List<Block> blocks, String target) {
+        return translatePage(blocks, target, List.of(), false)
+                .onSuccessTask(page -> Tasks.forResult(captions(page)));
+    }
+
+    static boolean complete(List<Block> blocks) {
+        return !blocks.isEmpty() && blocks.stream().allMatch(b -> b.decision != null
+                || b.text().codePoints().noneMatch(Character::isLetter));
+    }
+
+    // OCR may vary the line height even when the source is unchanged. Verify
+    // all additional pixels as well, including any digit outside the old box.
+    private static boolean covers(Rect old, Rect current, Predicate<Rect> unchanged) {
+        if (old.contains(current)) return true; // The caller already checked old.
+        if (!TranslationContinuity.withinLine(old.left, old.top, old.right, old.bottom,
+                current.left, current.top, current.right, current.bottom)) return false;
+        Rect union = new Rect(old);
+        union.union(current);
+        return unchanged.test(union);
+    }
+
+    static List<Block> restoreUnchanged(List<Block> fresh, List<Block> old, Predicate<Rect> unchanged) {
+        List<Block> result = new ArrayList<>(fresh);
+        // If OCR has joined multiple old labels, verify the spaces between them too.
+        for (Block current : fresh) {
+            if (current.decision != null) continue;
+            Rect box = current.bounds();
+            List<Block> covered = old.stream().filter(b -> Rect.intersects(box, b.bounds())).toList();
+            if (covered.size() < 2 || covered.stream().anyMatch(b -> b.decision == null)) continue;
+            Rect union = new Rect(covered.get(0).bounds());
+            for (Block b : covered) union.union(b.bounds());
+            if (!TranslationContinuity.withinLine(box.left, box.top, box.right, box.bottom,
+                    union.left, union.top, union.right, union.bottom)
+                    || !unchanged.test(union) || !covers(union, box, unchanged)
+                    || result.stream().anyMatch(b -> b != current && Rect.intersects(union, b.bounds()))) continue;
+            result.remove(current);
+            result.addAll(covered);
+        }
+        for (Block prior : old) {
+            Rect box = prior.bounds();
+            if (prior.decision == null || box.isEmpty() || !unchanged.test(box)) continue;
+            boolean conflict = result.stream().anyMatch(b -> Rect.intersects(box, b.bounds())
+                    && (b.decision != null || !covers(box, b.bounds(), unchanged)));
+            if (conflict) continue;
+            result.removeIf(b -> Rect.intersects(box, b.bounds()));
+            result.add(prior);
+        }
+        result.sort(Comparator.comparingInt((Block b) -> b.bounds().top).thenComparingInt(b -> b.bounds().left));
+        return result;
+    }
+
+    private static Block match(Block block, List<Block> previous) {
+        // Verified scroll blocks and unchanged neighbours already carry their own decision.
+        if (block.decision != null) return block;
+        Rect a = block.bounds();
+        Block found = null;
+        for (Block old : previous) {
+            if (old.decision == null || !old.text().equals(block.text())) continue;
+            Rect b = old.bounds();
+            if (TranslationContinuity.near(a.left, a.top, a.right, a.bottom, b.left, b.top, b.right, b.bottom)) {
+                if (found != null) return null; // Two plausible matches, resolve afresh.
+                found = old;
+            }
+        }
+        return found;
+    }
+
+    Task<List<Block>> translatePage(List<Block> blocks, String target, List<Block> previous, boolean local) {
+        List<Block> page = new ArrayList<>(blocks);
+        List<Block> matches = new ArrayList<>(blocks.size());
+        int matched = 0;
+        for (Block block : blocks) {
+            Block old = match(block, previous);
+            matches.add(old);
+            if (old != null) matched++;
+        }
+        boolean samePage = local || matched * 2 >= Math.max(blocks.size(), previous.size());
+        Map<Integer, Task<Block>> pending = new HashMap<>();
+        for (int i = 0; i < blocks.size(); i++) {
+            Block block = blocks.get(i);
+            String text = block.text();
+            if (text.codePoints().noneMatch(Character::isLetter)) continue;
+            TranslationContext.Topic topic = topicFor(block, blocks);
+            Block old = matches.get(i);
+            if (old != null && TranslationContinuity.reuse(text, target, old.decision.target(),
+                    topic, old.decision.topic(), samePage || old == block)) {
+                page.set(i, block.reuse(old));
                 continue;
             }
-            TranslationContext.Topic topic = topicFor(block, blocks);
-            pending.add(translateProtected(text, target, block.languageHint(), topic).onSuccessTask(result -> Tasks.forResult(
-                    captionFor(block, text, result))));
+            // A failed new decision must not publish an old target or meaning.
+            if (block.decision != null) {
+                page.set(i, new Block(block.bounds(), text, block.lineHeight(), block.lineCount(),
+                        block.languageHint(), block.style(), null));
+            }
+            String hint = old != null && !old.languageHint().isEmpty() ? old.languageHint() : block.languageHint();
+            pending.put(i, translateProtected(text, target, hint, topic).onSuccessTask(result ->
+                    Tasks.forResult(block.resolved(target, topic, hint, result))));
         }
-        return Tasks.whenAllComplete(pending.toArray(new Task<?>[0])).continueWith(ignored -> {
-            List<Caption> captions = new ArrayList<>();
+        if (pending.isEmpty()) return Tasks.forResult(page);
+        return Tasks.whenAllComplete(pending.values().toArray(new Task<?>[0])).continueWith(ignored -> {
             Exception failure = null;
-            for (Task<Optional<Caption>> task : pending) {
+            for (var entry : pending.entrySet()) {
+                Task<Block> task = entry.getValue();
                 if (task.isSuccessful()) {
-                    task.getResult().ifPresent(captions::add);
+                    page.set(entry.getKey(), task.getResult());
                 } else if (task.getException() != null) {
                     failure = task.getException();
                 }
             }
-            if (captions.isEmpty() && failure != null) {
+            if (failure != null && page.stream().noneMatch(b -> b.decision != null && b.decision.caption() != null)) {
                 throw failure;
             }
-            return captions;
+            return page;
         });
-    }
-
-    private static Optional<Caption> captionFor(Block block, String source, String result) {
-        return result == null || result.isBlank() || source.equals(result)
-                ? Optional.empty()
-                : Optional.of(new Caption(block.bounds(), result, block.lineHeight(), block.lineCount(), block.style()));
     }
 
     private Task<String> translateProtected(String text, String target, String languageHint,
@@ -202,7 +333,11 @@ final class ScreenText implements AutoCloseable {
     }
 
     private Task<String> translate(String text, String target, String languageHint, TranslationContext.Topic topic) {
-        String key = "mlkit-v2/" + topic + "/" + target + "\n" + languageHint + "\n" + text;
+        String contextual = TranslationContext.label(text, target, topic);
+        if (contextual != null) return Tasks.forResult(contextual);
+        // OCR language hints can alternate between frames for identical short labels.
+        // Consult the contextual glossary first, then share the model result for the session.
+        String key = "mlkit-v4/" + target + "\n" + text;
         String cached = cache.get(key);
         if (cached != null) {
             return Tasks.forResult(cached);
@@ -211,9 +346,7 @@ final class ScreenText implements AutoCloseable {
         if (pending != null) {
             return pending;
         }
-        String contextual = TranslationContext.label(text, target, topic);
-        Task<String> task = contextual == null ? translateUncached(text, target, languageHint)
-                : Tasks.forResult(contextual);
+        Task<String> task = translateUncached(text, target, languageHint);
         pendingTranslations.put(key, task);
         task.addOnCompleteListener(done -> {
             pendingTranslations.remove(key);
@@ -297,19 +430,55 @@ final class ScreenText implements AutoCloseable {
         });
     }
 
-    private static List<Line> readLines(Text.TextBlock block) {
+    private static List<TextRow.Part> splitRow(Text.Line line, int height) {
+        List<TextRow.Part> parts = new ArrayList<>();
+        for (Text.Element word : line.getElements()) {
+            String text = word.getText().strip();
+            if (text.isEmpty()) continue;
+            Rect box = word.getBoundingBox();
+            if (box == null || box.isEmpty()) return List.of();
+            String language = word.getRecognizedLanguage();
+            // Some recognizers emit an entire row of Han characters as one element.
+            if (box.width() > 2 * height) {
+                List<TextRow.Part> symbols = new ArrayList<>();
+                for (Text.Symbol symbol : word.getSymbols()) {
+                    Rect b = symbol.getBoundingBox();
+                    if (b == null || b.isEmpty() || symbol.getText().isBlank()) continue;
+                    symbols.add(new TextRow.Part(b.left, b.top, b.right, b.bottom, symbol.getText(), language));
+                }
+                List<TextRow.Part> groups = TextRow.split(text, height, symbols);
+                if (!groups.isEmpty()) {
+                    parts.addAll(groups);
+                    continue;
+                }
+            }
+            parts.add(new TextRow.Part(box.left, box.top, box.right, box.bottom, text, language));
+        }
+        return TextRow.split(line.getText(), height, parts);
+    }
+
+    private static List<Line> readLines(Text.TextBlock block, RowLayout layout) {
         List<Line> lines = new ArrayList<>();
         for (Text.Line line : block.getLines()) {
             Rect bounds = line.getBoundingBox();
             if (bounds != null && !bounds.isEmpty() && !line.getText().isBlank()) {
-                lines.add(new Line(bounds, line.getText(),
-                        languageHint(line.getText(), line.getRecognizedLanguage())));
+                List<TextRow.Part> labels = layout.resolve(bounds, line.getText().strip(),
+                        splitRow(line, bounds.height()));
+                if (labels.isEmpty()) {
+                    lines.add(new Line(bounds, line.getText(),
+                            languageHint(line.getText(), line.getRecognizedLanguage()), false));
+                } else {
+                    for (TextRow.Part label : labels) {
+                        Rect box = new Rect(label.left(), label.top(), label.right(), label.bottom());
+                        lines.add(new Line(box, label.text(), languageHint(label.text(), label.language()), true));
+                    }
+                }
             }
         }
         Rect bounds = block.getBoundingBox();
         if (lines.isEmpty() && bounds != null && !bounds.isEmpty() && !block.getText().isBlank()) {
             lines.add(new Line(bounds, block.getText(),
-                    languageHint(block.getText(), block.getRecognizedLanguage())));
+                    languageHint(block.getText(), block.getRecognizedLanguage()), false));
         }
         return lines;
     }
@@ -322,13 +491,17 @@ final class ScreenText implements AutoCloseable {
             return TranslateLanguage.VIETNAMESE;
         }
         String hint = translateLanguage(recognized);
+        if (hint == null && text.length() <= 24 && text.chars().allMatch(ch -> ch < 128)
+                && text.chars().anyMatch(Character::isLetter)) {
+            return TranslateLanguage.ENGLISH;
+        }
         return hint == null ? "" : hint;
     }
 
     private static boolean continues(Line previous, Line next) {
         Rect a = previous.bounds();
         Rect b = next.bounds();
-        return previous.languageHint().equals(next.languageHint())
+        return !previous.separate() && !next.separate() && previous.languageHint().equals(next.languageHint())
                 && TextGeometry.continues(a.left, a.right, a.bottom, a.height(),
                         b.left, b.right, b.top, b.height());
     }
@@ -366,7 +539,8 @@ final class ScreenText implements AutoCloseable {
             heights[i] = line.bounds().height();
         }
         blocks.add(new Block(bounds, text.toString(), lineHeight(heights, lines.size(), bounds.height()),
-                lines.size(), lines.get(0).languageHint(), TextStyle.NORMAL));
+                lines.size(), lines.get(0).languageHint(), lines.get(0).separate()
+                        ? new TextStyle(false, true) : TextStyle.NORMAL));
     }
 
     private static float lineHeight(int[] heights, int count, int blockHeight) {
@@ -395,6 +569,7 @@ final class ScreenText implements AutoCloseable {
         languageId.close();
         translators.values().forEach(Translator::close);
         translators.clear();
+        cache.evictAll();
         pendingTranslations.clear();
         downloads.clear();
     }

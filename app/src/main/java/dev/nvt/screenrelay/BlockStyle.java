@@ -52,6 +52,9 @@ final class BlockStyle {
         }
         double[] heights = blocks.stream().mapToDouble(ScreenText.Block::lineHeight).sorted().toArray();
         float median = (float) heights[(heights.length - 1) / 2];
-        return blocks.stream().map(b -> b.styled(measure(image, b, median))).toList();
+        return blocks.stream().map(b -> {
+            TextStyle style = measure(image, b, median);
+            return b.styled(b.style().centered() ? new TextStyle(style.emphasized(), true) : style);
+        }).toList();
     }
 }

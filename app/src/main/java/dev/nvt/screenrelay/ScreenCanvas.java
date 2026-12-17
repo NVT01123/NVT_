@@ -40,6 +40,7 @@ final class ScreenCanvas extends View {
     private List<Label> labels;
     private Rect labelDisplay;
     private Rect suppressedArea;
+    private Runnable afterDraw;
     private boolean selectionMode;
     private boolean drawing;
 
@@ -100,6 +101,10 @@ final class ScreenCanvas extends View {
         invalidate();
     }
 
+    void afterNextDraw(Runnable callback) {
+        afterDraw = callback;
+    }
+
     boolean hasCaptions() {
         return !captions.isEmpty();
     }
@@ -146,6 +151,11 @@ final class ScreenCanvas extends View {
             canvas.scale(label.textScale(), label.textScale());
             label.text().draw(canvas);
             canvas.restore();
+        }
+        if (afterDraw != null) {
+            Runnable callback = afterDraw;
+            afterDraw = null;
+            callback.run();
         }
     }
 

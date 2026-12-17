@@ -1,5 +1,7 @@
 package dev.nvt.screenrelay;
 
+import java.util.BitSet;
+
 final class ScreenChangeDetector {
     private static final long LOCAL_SETTLE_MS = 140;
     private static final long SCROLL_SETTLE_MS = 90;
@@ -12,13 +14,56 @@ final class ScreenChangeDetector {
         }
     }
 
+    // A projection may still deliver clean frames queued before the overlay draw.
+    // Limit the one-shot rebase so an unchanged label cannot mask a later edit.
+    private static final long COMPOSITION_LIMIT_MS = 400;
+    private final BitSet overlay = new BitSet(WIDTH * HEIGHT);
+    private long overlayDeadline;
     private int[] reference;
     private int[] candidate;
     private long confirmationAt;
 
     void reset() {
+        overlay.clear();
         reference = null;
         candidate = null;
+    }
+
+    void expectOverlay(int[] before, Region patch) {
+        overlay.clear();
+        candidate = null;
+        if (patch == null) {
+            reference = before == null ? null : before.clone();
+        } else {
+            updateRegion(before, patch);
+        }
+    }
+
+    void includeOverlay(Region region) {
+        for (int y = region.top(); y < region.bottom(); y++) {
+            overlay.set(y * WIDTH + region.left(), y * WIDTH + region.right());
+        }
+    }
+
+    void overlayDrawn(long now) {
+        overlayDeadline = now + COMPOSITION_LIMIT_MS;
+    }
+
+    private void accountForOverlay(int[] pixels, long now) {
+        if (overlay.isEmpty()) return;
+        if (now > overlayDeadline) {
+            overlay.clear();
+            return;
+        }
+        // Consume only the first visible change under the captions. Do not
+        // replace the rest of the reference: it may already contain a scroll.
+        if (!similar(reference, pixels, overlay)) {
+            for (int i = overlay.nextSetBit(0); i >= 0; i = overlay.nextSetBit(i + 1)) {
+                reference[i] = pixels[i];
+            }
+            overlay.clear();
+            candidate = null;
+        }
     }
 
     long nextConfirmationAt() {
@@ -27,9 +72,11 @@ final class ScreenChangeDetector {
 
     Region settledChange(int[] pixels, long now) {
         if (reference == null) {
+            overlay.clear();
             reference = pixels;
             return null;
         }
+        accountForOverlay(pixels, now);
         if (similar(reference, pixels)) {
             candidate = null;
             return null;
@@ -137,9 +184,14 @@ final class ScreenChangeDetector {
     }
 
     private static boolean similar(int[] first, int[] second) {
+        return similar(first, second, null);
+    }
+
+    private static boolean similar(int[] first, int[] second, BitSet mask) {
         int largeChanges = 0;
         int subtleChanges = 0;
         for (int i = 0; i < first.length; i++) {
+            if (mask != null && !mask.get(i)) continue;
             int delta = difference(first[i], second[i]);
             if (delta > 20 && ++largeChanges > 20) {
                 return false;
